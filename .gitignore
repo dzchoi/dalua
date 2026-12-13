@@ -6,6 +6,8 @@
 *.o
 *.a
 
+.distrobox-name
+
 manual/manual.html
 
 testes/time.txt

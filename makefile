@@ -93,7 +93,7 @@ ALL_A= $(CORE_T)
 export TOP_DIR ?= $(CURDIR)
 
 # Application version displayed when dalua connects to a device.
-APP_VERSION := dalua-v1.2 (for firmware v0.99+)
+APP_VERSION := dalua-v1.3 (for firmware v1.10+)
 
 .PHONY: .build
 .DEFAULT_GOAL = .build
@@ -111,11 +111,12 @@ CFLAGS = -O2 -Os -flto=auto -Wall -Wextra -DLUA_32BITS -DAPP_VERSION='"$(APP_VER
 CFLAGS += -march=x86-64 -ffunction-sections -fdata-sections
 LDFLAGS = -static-libstdc++ -static-libgcc -flto=auto -Wl,--gc-sections -Wl,--strip-all
 
-LIBS = -lm -lreadline
+LIBS = -lm
+REPL_LIBS = -lreadline
 
 ifeq ($(OS), Windows_NT)
 SERIAL = serial_win
-LIBS += -lsetupapi
+REPL_LIBS += -lsetupapi
 MINGW_BIN = $(dir $(shell which $(CXX)))
 WIN_DLLS = \
 	$(MINGW_BIN)libreadline8.dll \
@@ -139,9 +140,9 @@ CXXFLAGS += -fno-threadsafe-statics
 vpath % $(TOP_DIR)
 
 dalua: dalua.o darepl.o serial_common.o $(SERIAL).o $(CORE_O) lauxlib.o
-	$(CXX) -o $@ $(LDFLAGS) $^ $(LIBS)
+	$(CXX) -o $@ $(LDFLAGS) $^ $(LIBS) $(REPL_LIBS)
 
-daluac: daluac.o dacomp.o fletcher32.o $(CORE_O) lauxlib.o
+daluac: daluac.o dacomp.o lrom.o fletcher32.o $(CORE_O) lauxlib.o
 	$(CC) -o $@ $(LDFLAGS) $^ $(LIBS)
 
 dalua_linux.zip: dalua daluac
@@ -162,7 +163,9 @@ dacomp.o: dacomp.c dacomp.h
 
 dalua.o: dalua.cpp darepl.hpp lua.hpp option.hpp opt_parser.hpp
 
-daluac.o: daluac.c dacomp.h
+daluac.o: daluac.c dacomp.h lrom.h
+
+lrom.o: lrom.c lrom.h
 
 darepl.o: darepl.cpp darepl.hpp lua.hpp option.hpp serial_common.hpp $(SERIAL).hpp
 

@@ -1,122 +1,114 @@
-#include <errno.h>              // for errno
-#include <stddef.h>             // for offsetof(), size_t
-#include <stdint.h>             // for uint32_t, uint16_t
-#include <stdlib.h>             // for malloc(), free()
-#include <string.h>             // for strerror()
-#include <sys/stat.h>           // for stat(), ...
+#include <ctype.h>              // for isdigit()
+#include <errno.h>              // for errno, EINTR
+#include <stdint.h>             // for uint32_t, UINT32_MAX
+#include <stdlib.h>             // for strtoul()
+#include <string.h>             // for strcmp(), strerror()
+#include <sys/stat.h>           // for stat()
 #include <time.h>               // for time_t, time()
 #include <unistd.h>             // for write(), STDOUT_FILENO
+#ifdef _WIN32
+#include <fcntl.h>              // for _O_BINARY
+#include <io.h>                 // for _setmode()
+#endif
 
-#include "checksum/fletcher32.h"  // for fletcher32()
-#include "dacomp.h"
-#include "lua.h"
-#include "lauxlib.h"
-// #include "lualib.h"
+#include "dacomp.h"             // for compile_chunk(), l_error()
+#include "lrom.h"               // for luaR_dump(), SLOT0_OFFSET, RIOTBOOT_HDR_LEN
+#include "lauxlib.h"            // for luaL_newstate(), LUA_ERRFILE
 
 
 
 // Program name for this application.
 const char* const PROGNAME = "daluac";
 
-#define RIOTBOOT_HDR_LEN    1024            // for Cortex-M
-static const uint32_t RIOTBOOT_MAGIC = 0x544f4952;  // "RIOT"
-
-// #define RIOTBOOT_LEN        (16 *1024)      // for Cortex-M
-// #define SLOT1_OFFSET        (RIOTBOOT_LEN + SLOT0_LEN)
-// static const uint32_t SLOT1_IMAGE_OFFSET = SLOT1_OFFSET + RIOTBOOT_HDR_LEN;
-
-// Note: In real firmware, riotboot_hdr_t.start_addr is used to mark the code's
-// starting address. However, for Lua bytecode, we can repurpose it to denote the
-// bytecode size, without losing the validity of the slot header.
-
-typedef struct {
-    uint32_t magic_number;      // Header magic number (always "RIOT")
-    uint32_t version;           // Integer representing the partition version
-    uint32_t start_addr;        // Address after the allocated space for the header
-    uint32_t chksum;            // Checksum of riotboot_hdr
-} riotboot_hdr_t;
-
-// Output the 1KB RIOT slot header to stdout.
-// ( -- )
-status_t dump_hdr(lua_State*, uint32_t mtime, uint32_t codesize)
+// The image buffer is valid for the duration of the callback.
+static int write_stdout(lua_State* L, const void* bytes, size_t size, void* data)
 {
-    static uint8_t hdr_buf[RIOTBOOT_HDR_LEN];
-
-    riotboot_hdr_t* const hdr = (riotboot_hdr_t*)hdr_buf;
-
-    // Generate image header
-    hdr->magic_number = RIOTBOOT_MAGIC;
-    hdr->version = mtime;        // Latest script modification time as the version.
-    hdr->start_addr = codesize;  // Size of the bytecode.
-
-    // Calculate header checksum
-    hdr->chksum = fletcher32(
-        (uint16_t*)hdr, offsetof(riotboot_hdr_t, chksum) / sizeof(uint16_t));
-
-    if ( write(STDOUT_FILENO, hdr_buf, sizeof(hdr_buf)) != (ssize_t)sizeof(hdr_buf) ) {
-        l_error("%s: stdout", strerror(errno));
-        return LUA_ERRFILE;
+    const char* next = bytes;
+    (void)L;
+    (void)data;
+    while ( size ) {
+        ssize_t n = write(STDOUT_FILENO, next, size);
+        if ( n < 0 && errno == EINTR )
+            continue;
+        if ( n <= 0 ) {
+            l_error("stdout: %s", n < 0 ? strerror(errno) : "write made no progress");
+            return LUA_ERRFILE;
+        }
+        next += n;
+        size -= (size_t)n;
     }
-
     return LUA_OK;
 }
 
 status_t main(int argc, char* argv[])
 {
-    if ( argc < 2 ) {
-        printf("Usage: %s <script-file>...\n"
-             "\tCompiles the script files (to stdout).\n", PROGNAME);
+    uint32_t image_base = SLOT0_OFFSET;
+    const int override_image_base = argc > 1 && strcmp(argv[1], "--image-base") == 0;
+    const int first_file = override_image_base ? 3 : 1;
+    time_t latest_mtime = 0;  // January 1, 1970, 00:00:00 UTC
+    lua_State* L;
+    status_t status;
+
+    if ( argc <= first_file ) {
+        fprintf(stderr, "Usage: daluac [--image-base <address>] <script-file>...\n"
+                        "       Emits a ROM image for the given image address.\n"
+                        "       --image-base defaults to 0x%x (SLOT0_OFFSET).\n",
+                        (unsigned)image_base);
         return LUA_ERROPT;
     }
 
-    time_t latest_mtime = 0;  // January 1, 1970, 00:00:00 UTC
-    for ( int i = 1 ; i < argc ; i++ ) {
-        if ( __builtin_strcmp(argv[i], "-") == 0 ) {
-            latest_mtime = time(NULL);  // current time
-            break;
+    if ( override_image_base ) {
+        char* end;
+        unsigned long address;
+        errno = 0;
+        address = strtoul(argv[2], &end, 0);
+        if ( errno || !isdigit((unsigned char)argv[2][0]) || *end
+          || address > UINT32_MAX - RIOTBOOT_HDR_LEN || address % 4 ) {
+            l_error("invalid image base: %s", argv[2]);
+            return LUA_ERROPT;
         }
+        image_base = (uint32_t)address;
+    }
 
+    // Use script modification times as the RIOT partition version; stdin has no
+    // file timestamp, so it contributes the current time.
+    for ( int i = first_file ; i < argc ; i++ ) {
         struct stat st;
-        if ( stat(argv[i], &st) != 0 ) {
-            l_error("%s: %s", strerror(errno), argv[i]);
-            return LUA_ERRFILE;
+        time_t mtime;
+        if ( !strcmp(argv[i], "-") ) {
+            mtime = time(NULL);
         }
-
-        if ( st.st_mtime > latest_mtime )
-            latest_mtime = st.st_mtime;
-    }
-
-    lua_State* L = luaL_newstate();
-    if ( L == NULL ) {
-        l_error("cannot create Lua environment: not enough memory");
-        return LUA_ERRMEM;
-    }
-
-    // Allocate an array for storing the compiled bytecode.
-    static const size_t INITIAL_CAPACITY = 32;  // Allocate 32 bytes initially.
-    array_t array = {
-        .memory = malloc(INITIAL_CAPACITY),
-        .size = 0,
-        .capacity = INITIAL_CAPACITY
-    };
-    if ( !array.memory ) {
-        l_error("cannot create buffer: not enough memory");
-        return LUA_ERRMEM;
-    }
-
-    status_t status = compile_files(L, (const char**)(argv + 1), &array);
-    if ( status == LUA_OK ) {
-        status = dump_hdr(L, latest_mtime, array.size);
-        if ( status == LUA_OK ) {
-            if ( write(STDOUT_FILENO, array.memory, array.size)
-                  != (ssize_t)array.size ) {
-                l_error("%s: stdout", strerror(errno));
-                status = LUA_ERRFILE;
+        else {
+            if ( stat(argv[i], &st) != 0 ) {
+                l_error("%s: %s", strerror(errno), argv[i]);
+                return LUA_ERRFILE;
             }
+            mtime = st.st_mtime;
         }
+        if ( mtime > latest_mtime )
+            latest_mtime = mtime;
     }
 
-    free(array.memory);
+#ifdef _WIN32
+    if ( _setmode(STDOUT_FILENO, _O_BINARY) == -1 ) {
+        l_error("stdout: %s", strerror(errno));
+        return LUA_ERRFILE;
+    }
+#endif
+
+    L = luaL_newstate();
+    if ( !L ) {
+        l_error("cannot create Lua environment");
+        return LUA_ERRMEM;
+    }
+    status = compile_chunk(L, argv + first_file);
+    if ( status == LUA_OK ) {
+        status = luaR_dump(L, image_base, (uint32_t)latest_mtime, write_stdout, NULL);
+        if ( status == LUA_ERRMEM )
+            l_error("cannot allocate ROM image");
+        else if ( status == LUA_ERRRUN )
+            l_error("cannot export ROM image");
+    }
     lua_close(L);
     return status;
 }

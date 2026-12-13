@@ -1,7 +1,6 @@
 #pragma once
 
 #include <limits.h>             // for INT_MIN
-#include <stddef.h>             // for size_t
 #include <stdio.h>              // for fprintf(), stderr
 
 #include "lua.h"                // for lua_State
@@ -12,7 +11,7 @@
 // condition.
 typedef int status_t;  // E.g. LUA_OK, LUA_ERRSYNTAX, etc
 
-// Additional Lua statuses. They do not have an associated error message on the stck.
+// Additional Lua statuses. They do not have an associated error message on the stack.
 static const status_t LUA_ERROPT   = -1;  // Command-line argument error
 static const status_t LUA_ERRIO    = -2;  // IO error (e.g. serial connection lost)
 static const status_t LUA_ERRFATAL = -3;  // Non-recoverable IO error (e.g. EOF in stdin)
@@ -36,15 +35,7 @@ static const status_t LUA_NOSTATUS = INT_MIN;
 // Program name for this application, "daluac".
 extern const char* const PROGNAME;
 
-// Dynamic array that can enlarge as more data is written.
-typedef struct {
-    void* memory;
-    size_t size;
-    size_t capacity;
-} array_t;
-
-// Compile the given files and output the bytecode to stdout.
-// If filename is NULL, it reads from the stdin. The first line in the file is ignored
-// if it starts with '#'.
-// ( -- )
-status_t compile_files(lua_State* L, const char* filenames[], array_t* parray);
+// Compile and combine a NULL-terminated list of script filenames.
+// Use "-" to read from stdin. A first line beginning with '#' is skipped.
+// On success, leave the compiled closure on the stack.
+status_t compile_chunk(lua_State* L, char* const filenames[]);
